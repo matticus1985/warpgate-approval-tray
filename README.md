@@ -21,6 +21,8 @@ Administrator approval requests are outside this app's scope.
    Use the UI address, which can differ from the hostname used by PostgreSQL clients.
 5. Sign in through the embedded Warpgate website using your normal sign-in method.
    The bottom bar shows whether the app is monitoring.
+6. If the Warpgate session expires, the app opens a sign-in window. Monitoring
+   resumes after the next successful poll confirms sign-in.
 
 Windows 10/11 **x64** and [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)
 are required. The ZIP includes .NET; no .NET installation is needed to run it.
@@ -70,17 +72,29 @@ validation. The app uses these user endpoints:
 A real WebView2 session is used because discovering pending user requests requires
 session authentication; a personal API token alone does not provide this flow.
 OIDC sign-in redirects and popup windows use the shared WebView2 environment.
+If the approval API returns HTTP 401, the app opens a sign-in window using the
+same persistent WebView2 profile. Network/server errors do not trigger a sign-in
+prompt. Closing the sign-in window leaves monitoring paused; reopen it from the
+tray menu. The sign-in window closes automatically once its authenticated
+approvals request succeeds, and monitoring resumes.
+The app does not implement native Windows broker or silent Warpgate-session
+renewal. An existing Entra sign-in in the shared WebView2 profile may reduce
+prompts, but this depends on tenant and Conditional Access policies.
 Microsoft Entra sign-in has been exercised in one deployment; that does not prove
 compatibility with every tenant's Conditional Access, broker or device policies.
+The exact Windows/WebView2 runtime versions and Entra policies for that exercise
+were not recorded, and it did not validate session-expiry recovery.
 Other authentication methods and identity providers have not been comprehensively
 tested. No certificate-validation bypass is provided.
 
 Locally verified: Windows build/publish, sign-in in one deployment, authenticated
 polling, request discovery/details, session persistence across restart, and visual
 layout. Rejection was confirmed during manual testing. Automated checks cover
-parsing, decision payloads, origin validation, repeated clicks, disappearance races
-and layout bounds. Live remembered-approval reuse, prolonged hidden polling,
-sleep/resume, sign-out and session-expiry recovery still need broader testing.
+parsing, decision payloads, origin validation, session-expiry classification and
+recovery-state transitions, repeated clicks, disappearance races and layout bounds.
+Live remembered-approval reuse, prolonged hidden polling, Entra session-expiry and
+recovery, Conditional Access behavior, sign-out, and sleep/resume still need manual
+testing.
 The API does not expose a target name in this request response, so none is shown.
 
 The regular Warpgate website remains available in the main window. A small,
