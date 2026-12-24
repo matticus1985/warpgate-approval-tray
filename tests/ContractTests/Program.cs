@@ -15,8 +15,11 @@ Check(SessionHealth.Classify(401) == SessionState.AuthenticationRequired);
 foreach (var status in new[] { 0, 403, 404, 500 })
     Check(SessionHealth.Classify(status) == SessionState.Unavailable);
 var recovery = new SessionRecovery();
+Check(recovery.CanPoll);
+Check(!recovery.Observe(503) && recovery.CanPoll);
 Check(!recovery.HasAuthenticatedSession);
 Check(!recovery.Observe(401));
+Check(!recovery.CanPoll);
 Check(recovery.State == SessionState.AuthenticationRequired);
 Check(!recovery.Observe(401));
 Check(!recovery.Observe(200));
@@ -24,29 +27,46 @@ Check(recovery.State == SessionState.Monitoring);
 Check(recovery.HasAuthenticatedSession);
 Check(recovery.Observe(401));
 Check(recovery.State == SessionState.AuthenticationRequired);
+Check(!recovery.CanPoll);
 recovery.BeginSignIn();
 Check(recovery.State == SessionState.SigningIn);
+Check(!recovery.CanPoll);
 Check(!recovery.Observe(401));
 recovery.SignInWindowClosed();
 Check(recovery.State == SessionState.AuthenticationRequired);
+Check(!recovery.CanPoll);
 Check(!recovery.Observe(401));
 Check(!recovery.Observe(500));
-Check(recovery.State == SessionState.Unavailable);
+Check(recovery.IsRequired && !recovery.CanPoll);
 Check(!recovery.Observe(401));
 Check(!recovery.Observe(200));
+Check(recovery.CanPoll);
 Check(recovery.State == SessionState.Monitoring);
 Check(recovery.Observe(401));
 recovery.Reset();
+Check(recovery.CanPoll);
 Check(!recovery.IsRequired);
 Check(recovery.State == SessionState.Unavailable);
 Check(!recovery.HasAuthenticatedSession);
 Check(!recovery.Observe(401));
 Check(recovery.State == SessionState.AuthenticationRequired);
 recovery.BeginSignIn();
-Check(recovery.SignInAuthenticated());
+Check(!recovery.Observe(503) && !recovery.CanPoll);
+Check(!recovery.Observe(200) && recovery.CanPoll);
 Check(recovery.State == SessionState.Monitoring);
 Check(recovery.HasAuthenticatedSession);
-Check(!recovery.SignInAuthenticated());
+recovery.SignInWindowClosed();
+Check(recovery.CanPoll);
+var gateway = new Uri("https://gateway.test:8443/");
+const string approvals = "https://gateway.test:8443/@warpgate/api/auth/web-auth-requests";
+Check(SessionHealth.IsApprovalSuccess(gateway, "GET", approvals, 200));
+foreach (var code in new[] { 0, 204, 302, 401, 403, 500 })
+    Check(!SessionHealth.IsApprovalSuccess(gateway, "GET", approvals, code));
+Check(!SessionHealth.IsApprovalSuccess(gateway, "POST", approvals, 200));
+foreach (var url in new[] { approvals + "/stream", approvals.Replace("https:", "http:"),
+    approvals.Replace("8443", "8444"), approvals.Replace("gateway.test", "gateway.test.example"),
+    approvals.Replace("gateway.test", "user@gateway.test"), "https://gateway.test:8443/@warpgate/api/info", "invalid" })
+    Check(!SessionHealth.IsApprovalSuccess(gateway, "GET", url, 200));
 using (var signInWindow = new SignInWindow(new Uri("https://example.com/"), null!, _ => { }, _ => { }))
 {
     Check(signInWindow.TopMost);

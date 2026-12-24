@@ -21,8 +21,8 @@ Administrator approval requests are outside this app's scope.
    Use the UI address, which can differ from the hostname used by PostgreSQL clients.
 5. Sign in through the embedded Warpgate website using your normal sign-in method.
    The bottom bar shows whether the app is monitoring.
-6. If the Warpgate session expires, the app opens a sign-in window. Monitoring
-   resumes after the next successful poll confirms sign-in.
+6. If your session expires, polling pauses and a sign-in window opens once.
+   Sign in to resume. If monitoring stays paused, use **Check approvals now**.
 
 Windows 10/11 **x64** and [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)
 are required. The ZIP includes .NET; no .NET installation is needed to run it.
@@ -38,7 +38,7 @@ profile is stored separately and survives updates.
 ## Review a request
 
 Initiate a controlled client connection that requires your own Warpgate approval.
-The app polls every five seconds and shows the verification code, protocol,
+While signed in, the app polls every five seconds and shows the verification code, protocol,
 client address seen by Warpgate, and request time.
 
 **Compare the code with the one shown by your connecting client before approving.**
@@ -72,11 +72,12 @@ validation. The app uses these user endpoints:
 A real WebView2 session is used because discovering pending user requests requires
 session authentication; a personal API token alone does not provide this flow.
 OIDC sign-in redirects and popup windows use the shared WebView2 environment.
-If the approval API returns HTTP 401, the app opens a sign-in window using the
-same persistent WebView2 profile. Network/server errors do not trigger a sign-in
-prompt. Closing the sign-in window leaves monitoring paused; reopen it from the
-tray menu. The sign-in window closes automatically once its authenticated
-approvals request succeeds, and monitoring resumes.
+An HTTP 401 pauses background polling. If you were previously signed in, the
+app opens one sign-in window using the same persistent WebView2 profile.
+Closing it leaves polling paused. Use **Open Warpgate / sign in** to try again.
+The tray listens for Warpgate's successful approval-list request after login,
+then verifies the session in the main window before resuming. The sign-in
+window has no polling timer. Network/server errors do not trigger a sign-in prompt.
 The app does not implement native Windows broker or silent Warpgate-session
 renewal. An existing Entra sign-in in the shared WebView2 profile may reduce
 prompts, but this depends on tenant and Conditional Access policies.
@@ -162,7 +163,7 @@ dotnet run --project tests/ContractTests -c Release -- --preview
 Build a self-contained release ZIP and checksum file:
 
 ```powershell
-./scripts/Publish-Windows.ps1 -Version 0.1.0
+./scripts/Publish-Windows.ps1 -Version 0.1.2
 ```
 
 Outputs are written to `artifacts/`. For a plain publish folder:

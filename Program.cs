@@ -85,7 +85,7 @@ internal sealed class TrayWindow : Form
         menu.Items.Add("Exit", null, (_, _) => { exiting = true; Close(); });
         tray.ContextMenuStrip = menu;
         tray.DoubleClick += (_, _) => ShowWindow();
-        timer.Tick += async (_, _) => await PollAsync();
+        timer.Tick += async (_, _) => { if (sessionRecovery.CanPoll) await PollAsync(); };
         Shown += async (_, _) => await StartAsync();
         FormClosing += (_, e) => { if (!exiting && e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); } };
         FormClosed += (_, _) => { signInWindow?.Close(); timer.Stop(); tray.Visible = false; tray.Dispose(); browser.Dispose(); };
@@ -104,6 +104,12 @@ internal sealed class TrayWindow : Form
             browser.CoreWebView2.WebMessageReceived += OnWebMessage;
             browser.CoreWebView2.Settings.IsNonClientRegionSupportEnabled = false;
             SignInWindow.AttachPopupHandler(browser.CoreWebView2, webViewEnvironment, this, message => status.Text = message);
+            browser.CoreWebView2.WebResourceResponseReceived += (_, e) =>
+            {
+                if (!busy && sessionRecovery.IsRequired && OnOrigin(browser.Source?.ToString()) &&
+                    SessionHealth.IsApprovalSuccess(origin!, e.Request.Method, e.Request.Uri, e.Response.StatusCode))
+                    _ = PollAsync();
+            };
             browser.CoreWebView2.NavigationCompleted += async (_, _) => {
                 try { await FitGatewayPageAsync(); }
                 catch { status.Text = "Page changed while adjusting layout. Monitoring will retry."; }
@@ -112,7 +118,7 @@ internal sealed class TrayWindow : Form
             var config = Path.Combine(dataDir, "address.txt");
             if (File.Exists(config) && TryOrigin(File.ReadAllText(config).Trim(), out var saved)) origin = saved;
             if (origin is null) await ChangeAddressAsync(); else Navigate();
-            timer.Start();
+            timer.Enabled = sessionRecovery.CanPoll;
         }
         catch (Exception ex) { status.Text = "Startup failed: " + ex.Message; MessageBox.Show(this, ex.Message, "Could not start WebView2"); }
     }
@@ -146,6 +152,7 @@ internal sealed class TrayWindow : Form
         if (form.ShowDialog(this) != DialogResult.OK) return;
         generation++;
         sessionRecovery.Reset();
+        timer.Start();
         signInWindow?.Close();
         foreach (var task in pending.Values) task.TrySetException(new InvalidOperationException("Warpgate address changed."));
         origin = value;
@@ -193,6 +200,8 @@ internal sealed class TrayWindow : Form
             var epoch = generation;
             var response = await ApiAsync("GET", "/@warpgate/api/auth/web-auth-requests");
             if (epoch != generation || IsDisposed) return;
+            if (response.Status == 200 && response.Body.ValueKind != JsonValueKind.Array)
+                throw new InvalidOperationException("Unexpected API response.");
             ObserveSessionStatus(response.Status);
             if (sessionRecovery.State == SessionState.AuthenticationRequired)
             {
@@ -240,6 +249,7 @@ internal sealed class TrayWindow : Form
                 return "The cache duration changed or caching was disabled. Close this dialog and use Check approvals now to review it again.";
             var result = await ApiAsync("POST", $"/@warpgate/api/auth/state/{parsed:D}/" +
                 (decision == Decision.Reject ? "reject" : "approve"), Decisions.Body(decision));
+            if (epoch != generation) return "Warpgate address changed.";
             if (result.Status == 200) return null;
             if (result.Status == 401) { ObserveSessionStatus(result.Status); return "Your Warpgate session expired. Sign in again to continue."; }
             return result.Status == 404 ? "The request expired, was already handled, or is no longer available." : $"Warpgate returned HTTP {result.Status}. Check your session and try again.";
@@ -294,7 +304,9 @@ internal sealed class TrayWindow : Form
 
     private void ObserveSessionStatus(int status)
     {
-        if (sessionRecovery.Observe(status)) OpenSignInWindow();
+        var prompt = sessionRecovery.Observe(status);
+        timer.Enabled = sessionRecovery.CanPoll;
+        if (prompt) OpenSignInWindow();
         if (sessionRecovery.State == SessionState.Monitoring) signInWindow?.Close();
     }
 
@@ -308,14 +320,13 @@ internal sealed class TrayWindow : Form
             return;
         }
 
-        var window = new SignInWindow(origin, environment, authenticatedWindow =>
+        var window = new SignInWindow(origin, environment, source =>
         {
             if (IsDisposed || !IsHandleCreated) return;
             BeginInvoke(() =>
             {
-                if (!ReferenceEquals(signInWindow, authenticatedWindow) || !sessionRecovery.SignInAuthenticated()) return;
-                status.Text = "Sign-in confirmed. Resuming approval monitoring.";
-                authenticatedWindow.Close();
+                if (!ReferenceEquals(signInWindow, source) || !sessionRecovery.IsRequired) return;
+                // Confirm the shared session in the main view before resuming the timer.
                 _ = PollAsync();
             });
         }, message => status.Text = message);
@@ -344,6 +355,14 @@ internal sealed record ApiResult(int Status, JsonElement Body);
 internal enum SessionState { Monitoring, AuthenticationRequired, SigningIn, Unavailable }
 internal static class SessionHealth
 {
+    // Warpgate refreshes the approval list when the signed-in user changes,
+    // including after an in-page login that doesn't reload the document.
+    internal static bool IsApprovalSuccess(Uri origin, string method, string url, int status) =>
+        status == 200 && method == "GET" && Uri.TryCreate(url, UriKind.Absolute, out var u) &&
+        u.Scheme == Uri.UriSchemeHttps && u.Scheme == origin.Scheme && u.Host == origin.Host &&
+        u.Port == origin.Port && u.UserInfo.Length == 0 &&
+        u.AbsolutePath == "/@warpgate/api/auth/web-auth-requests";
+
     internal static SessionState Classify(int status) => status switch
     {
         200 => SessionState.Monitoring,
@@ -356,6 +375,7 @@ internal sealed class SessionRecovery
     private bool signInPrompted;
     internal SessionState State { get; private set; } = SessionState.Unavailable;
     internal bool IsRequired => State is SessionState.AuthenticationRequired or SessionState.SigningIn;
+    internal bool CanPoll => !IsRequired;
     internal bool HasAuthenticatedSession { get; private set; }
 
     internal bool Observe(int status)
@@ -373,19 +393,13 @@ internal sealed class SessionRecovery
                 signInPrompted = true;
                 return true;
             default:
-                if (State != SessionState.SigningIn) State = SessionState.Unavailable;
+                // A failed manual check must not restart polling after a 401.
+                if (!IsRequired) State = SessionState.Unavailable;
                 return false;
         }
     }
 
     internal void BeginSignIn() { State = SessionState.SigningIn; signInPrompted = true; }
-    internal bool SignInAuthenticated()
-    {
-        if (State != SessionState.SigningIn) return false;
-        Observe(200);
-        return true;
-    }
-
     internal void SignInWindowClosed() { if (State == SessionState.SigningIn) State = SessionState.AuthenticationRequired; }
     internal void Reset() { State = SessionState.Unavailable; signInPrompted = false; HasAuthenticatedSession = false; }
 }
@@ -393,16 +407,14 @@ internal sealed class SignInWindow : Form
 {
     private readonly WebView2 browser = new() { Dock = DockStyle.Fill };
     private readonly Label status = new() { Dock = DockStyle.Bottom, AutoSize = true, Padding = new Padding(12, 8, 12, 8), Text = "Sign in to Warpgate. Monitoring resumes after sign-in." };
-    private readonly System.Windows.Forms.Timer authenticationTimer = new() { Interval = 1000 };
     private readonly Uri signInUri;
     private readonly CoreWebView2Environment environment;
-    private readonly Action<SignInWindow> authenticated;
-    private bool authenticationConfirmed;
+    private readonly Action<SignInWindow> checkSession;
 
-    internal SignInWindow(Uri origin, CoreWebView2Environment environment, Action<SignInWindow> authenticated, Action<string> reportPopupError)
+    internal SignInWindow(Uri origin, CoreWebView2Environment environment, Action<SignInWindow> checkSession, Action<string> reportPopupError)
     {
         this.environment = environment;
-        this.authenticated = authenticated;
+        this.checkSession = checkSession;
         signInUri = new Uri(origin, "/@warpgate/");
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
@@ -418,8 +430,7 @@ internal sealed class SignInWindow : Form
         Controls.Add(browser);
         Controls.Add(status);
         Shown += async (_, _) => await NavigateAsync(reportPopupError);
-        authenticationTimer.Tick += async (_, _) => await CheckAuthenticationAsync();
-        FormClosed += (_, _) => { authenticationTimer.Stop(); authenticationTimer.Dispose(); browser.Dispose(); };
+        FormClosed += (_, _) => browser.Dispose();
     }
 
     internal void BringToFrontAndActivate()
@@ -437,36 +448,19 @@ internal sealed class SignInWindow : Form
             await browser.EnsureCoreWebView2Async(environment);
             browser.CoreWebView2.Settings.IsNonClientRegionSupportEnabled = false;
             AttachPopupHandler(browser.CoreWebView2, environment, this, reportPopupError);
-            browser.CoreWebView2.WebMessageReceived += OnWebMessageReceived;
+            browser.CoreWebView2.WebResourceResponseReceived += (_, e) =>
+            {
+                if (IsSignInOrigin(browser.Source?.ToString()) &&
+                    SessionHealth.IsApprovalSuccess(signInUri, e.Request.Method, e.Request.Uri, e.Response.StatusCode))
+                    checkSession(this);
+            };
             browser.CoreWebView2.NavigationCompleted += (_, e) =>
             {
                 if (!e.IsSuccess) status.Text = $"Sign-in page could not be loaded ({e.WebErrorStatus}). Check your connection and retry.";
-                else _ = CheckAuthenticationAsync();
             };
             browser.CoreWebView2.Navigate(signInUri.ToString());
-            authenticationTimer.Start();
         }
         catch (Exception ex) { status.Text = "Could not load Warpgate sign-in: " + ex.Message; }
-    }
-
-    private async Task CheckAuthenticationAsync()
-    {
-        if (authenticationConfirmed || browser.CoreWebView2 is null || !IsSignInOrigin(browser.Source?.ToString())) return;
-        var expectedOrigin = JsonSerializer.Serialize(signInUri.GetLeftPart(UriPartial.Authority));
-        await browser.CoreWebView2.ExecuteScriptAsync($$"""
-        (() => {
-          if (location.origin !== {{expectedOrigin}} || window.__warpgateSignInCheckPending) return;
-          window.__warpgateSignInCheckPending = true;
-          fetch('/@warpgate/api/auth/web-auth-requests', {
-            credentials: 'same-origin', redirect: 'error', cache: 'no-store',
-            headers: { 'Accept': 'application/json' }
-          }).then(async response => {
-            if (!response.ok) return;
-            const requests = await response.json();
-            if (Array.isArray(requests)) window.chrome.webview.postMessage('warpgate-session-authenticated');
-          }).catch(() => {}).finally(() => { window.__warpgateSignInCheckPending = false; });
-        })();
-        """);
     }
 
     private bool IsSignInOrigin(string? url) =>
@@ -474,15 +468,6 @@ internal sealed class SignInWindow : Form
         string.Equals(signInUri.Scheme, actual.Scheme, StringComparison.OrdinalIgnoreCase) &&
         string.Equals(signInUri.Host, actual.Host, StringComparison.OrdinalIgnoreCase) &&
         signInUri.Port == actual.Port;
-
-    private void OnWebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
-    {
-        if (authenticationConfirmed || !IsSignInOrigin(e.Source) ||
-            e.WebMessageAsJson != "\"warpgate-session-authenticated\"") return;
-        authenticationConfirmed = true;
-        authenticationTimer.Stop();
-        authenticated(this);
-    }
 
     internal static void AttachPopupHandler(CoreWebView2 core, CoreWebView2Environment environment, Form owner, Action<string> reportError)
     {

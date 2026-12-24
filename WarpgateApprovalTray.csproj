@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <ApplicationIcon>assets/warpgate.ico</ApplicationIcon>
-    <Version>0.1.0</Version>
+    <Version>0.1.2</Version>
     <Authors>matticus1985</Authors>
     <Description>Free unofficial Windows tray companion for Warpgate login approvals.</Description>
     <RepositoryUrl>https://github.com/matticus1985/warpgate-approval-tray</RepositoryUrl>
